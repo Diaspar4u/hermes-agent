@@ -26,7 +26,7 @@ def test_topic_tool_is_registered_only_in_the_telegram_bundle():
         handler=topic_tool.telegram_topic_start,
         emoji="🧵",
     )
-    from toolsets import TOOLSETS
+    from tools.toolsets import TOOLSETS
 
     assert "telegram_topic_start" in TOOLSETS["hermes-telegram"]["tools"]
     assert "telegram_topic_start" not in TOOLSETS["hermes-cli"]["tools"]
