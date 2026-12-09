@@ -787,6 +787,41 @@ class TestSkillTextDescription:
 
 
 class TestBrowserExec:
+    @pytest.mark.parametrize("expires", ["idle", "timeout"])
+    @pytest.mark.parametrize("explicit_dir", [False, True])
+    def test_expiry_only_reloads_the_managed_harness(self, monkeypatch, tmp_path, explicit_dir, expires):
+        monkeypatch.setattr(bu_cli, "_managed_harness_daemons", {})
+        monkeypatch.setattr(bu_cli, "_driven_daemons", {})
+        monkeypatch.setattr(bu_cli, "_managed_reaper_started", False)
+        monkeypatch.setattr(bu_cli, "schedule", lambda *_: None)
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["harness-test"])
+        monkeypatch.setattr(bu_cli, "_route_exec", lambda *_: (None, False))
+        env = {"BH_HOME": str(tmp_path), "BU_CDP_URL": "http://127.0.0.1:42222"}
+        if explicit_dir:
+            env["BH_RUNTIME_DIR"] = str(tmp_path / "external")
+        monkeypatch.setattr(bu_cli, "_base_subprocess_env", lambda **_: dict(env))
+        calls = []
+
+        def run_cli(cmd, _code, child_env, _timeout):
+            calls.append((cmd[-1], bu_cli.daemon_identity(child_env)))
+            if expires == "timeout" and cmd[-1] != "--reload":
+                raise subprocess.TimeoutExpired(cmd, _timeout)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", run_cli)
+        result = bu_cli.browser_exec("print('ok')", session="isolated")
+        assert isinstance(result, str)
+        assert bool(json.loads(result).get("success")) is (expires == "idle")
+        if expires == "idle":
+            for state in bu_cli._managed_harness_daemons.values():
+                state.last_used -= state.inactivity_timeout + 1
+            bu_cli._reap_managed_harness_daemons()
+
+        assert not bu_cli._managed_harness_daemons
+        assert len(calls) == (1 if explicit_dir else 2)
+        if not explicit_dir:
+            assert calls[1] == ("--reload", calls[0][1])
+
     def test_missing_cli_returns_install_hint(self, monkeypatch):
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: None)
         result = json.loads(bu_cli.browser_exec("print(page_info())"))

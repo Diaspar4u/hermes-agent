@@ -20,9 +20,12 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
+from agent.periodic_scheduler import schedule
+from agent.runtime_session_store import is_worker_process
 from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
 from hermes_constants import get_hermes_home, hermes_home_key
@@ -180,7 +183,7 @@ def _harness_credentials() -> dict:
     return {key: value for key, value in values.items() if value is not None}
 
 
-def _base_subprocess_env() -> dict:
+def _base_subprocess_env(*, namespace: bool = True) -> dict:
     from browser.session import build_browser_env
     env = build_browser_env()
     env.update(_harness_credentials())
@@ -199,7 +202,8 @@ def _base_subprocess_env() -> dict:
     env.setdefault("ANONYMIZED_TELEMETRY", "false")
     # The harness reuses any live daemon of a BU_NAME in its runtime dir, and that dir is per OS user:
     # every profile (served, CLI, cron) gets its own, or one drives another's attached browser (#149829).
-    namespace_harness_dirs(env, hermes_home_key())
+    if namespace:
+        namespace_harness_dirs(env, hermes_home_key())
     # A daemon the CLI starts inherits this tag; _own_harness_daemon owns only one that names us.
     env.update(spawn_env("browser-harness-daemon"))
     return env
@@ -630,6 +634,116 @@ _real_profile_fallback: dict[str, str] = {}
 _real_profile_note_delivered: set = set()
 
 
+@dataclass
+class _ManagedHarnessDaemon:
+    cmd: tuple[str, ...]
+    env: dict[str, Any]
+    inactivity_timeout: float
+    last_used: float = field(default_factory=time.monotonic)
+    lock: Any = field(default_factory=threading.RLock)
+    reload_requested: bool = False
+
+
+_managed_harness_daemons: dict[tuple[str, ...], _ManagedHarnessDaemon] = {}
+_managed_reaper_started = False
+
+
+def _namespace_exec_daemon(env: dict) -> bool:
+    home = hermes_home_key()
+    managed = not (env.get("BH_RUNTIME_DIR") or env.get("BH_TMP_DIR") or is_worker_process())
+    tag = f"{home}\0{os.getpid()}\0{env.get('BU_NAME') or 'default'}" if managed else home
+    namespace_harness_dirs(env, tag)
+    return managed
+
+
+def _request_managed_reload(identity: tuple[str, ...]) -> bool:
+    """The holder or next reaper tick honors a busy daemon's stop request."""
+    with _driven_daemons_lock:
+        state = _managed_harness_daemons.get(identity)
+        if state is None:
+            return False
+        state.reload_requested = True
+    _reap_managed_harness_one(identity, state)
+    return True
+
+
+def _reload_managed_harness_locked(identity: tuple[str, ...], state: _ManagedHarnessDaemon) -> bool:
+    """Retire only on confirmed native reload; callers hold the exact record's lock."""
+    try:
+        result = _run_cli_killing_process_group([*state.cmd, "--reload"], "", state.env, 15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    with _driven_daemons_lock:
+        if _managed_harness_daemons.get(identity) is state:
+            _managed_harness_daemons.pop(identity)
+            _driven_daemons.pop(identity, None)
+    with _owned_daemon_groups_lock:
+        pgid = _owned_daemon_groups.pop(identity, None)
+    if pgid is not None:
+        release_process_group_once_empty(pgid)
+    return True
+
+
+def _reap_managed_harness_one(identity: tuple[str, ...], state: _ManagedHarnessDaemon) -> None:
+    if not state.lock.acquire(blocking=False):
+        return
+    try:
+        with _driven_daemons_lock:
+            due = state.reload_requested or time.monotonic() - state.last_used >= state.inactivity_timeout
+            if _managed_harness_daemons.get(identity) is not state or not due:
+                return
+        _reload_managed_harness_locked(identity, state)
+    finally:
+        state.lock.release()
+
+
+def _reap_managed_harness_daemons() -> None:
+    with _driven_daemons_lock:
+        snapshot = list(_managed_harness_daemons.items())
+    for identity, state in snapshot:
+        _reap_managed_harness_one(identity, state)
+
+
+@contextlib.contextmanager
+def _managed_harness_operation(managed: bool, env: dict, cmd: list[str]):
+    if not managed:
+        yield None
+        return
+    global _managed_reaper_started
+    identity, home = daemon_identity(env), hermes_home_key()
+    inactivity_timeout = max(30, _lazy_call("browser.session", "_get_session_inactivity_timeout", 120,
+                                           "Browser Use inactivity timeout lookup failed"))
+    while True:
+        with _driven_daemons_lock:
+            state = _managed_harness_daemons.get(identity)
+            if state is None:
+                state = _ManagedHarnessDaemon(tuple(cmd), dict(env), inactivity_timeout)
+                _managed_harness_daemons[identity] = state
+            if not _managed_reaper_started:
+                schedule(_reap_managed_harness_daemons, 5)
+                _managed_reaper_started = True
+        state.lock.acquire()
+        with _driven_daemons_lock:
+            if _managed_harness_daemons.get(identity) is state:
+                _driven_daemons[identity] = home
+                state.cmd, state.env, state.inactivity_timeout = tuple(cmd), dict(env), inactivity_timeout
+                break
+        state.lock.release()
+    try:
+        yield state
+    finally:
+        try:
+            with _driven_daemons_lock:
+                state.last_used = time.monotonic()
+                requested = _managed_harness_daemons.get(identity) is state and state.reload_requested
+            if requested:
+                _reload_managed_harness_locked(identity, state)
+        finally:
+            state.lock.release()
+
+
 def stop_harness_daemons(home_key: Optional[str] = None) -> None:
     """Stop every harness daemon this process drove (only ``home_key``'s when given), through the
     harness's own identity-checked ``--reload``; the next browser_exec respawns one on the endpoint
@@ -664,6 +778,8 @@ def _reload_daemons(daemons) -> None:  # each ``daemon_identity`` daemon, with i
         return
     env = _base_subprocess_env()
     for daemon in daemons:
+        if _request_managed_reload(daemon):
+            continue
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             _run_cli_killing_process_group([*cmd, "--reload"], "", daemon_env(env, daemon), 15)
         with _owned_daemon_groups_lock:
@@ -767,6 +883,14 @@ def _reload_if_republished(env: dict, generation: int) -> None:
     _reload_daemons([daemon])
 
 
+def _finish_harness_operation(env: dict, generation: int, state: _ManagedHarnessDaemon | None) -> None:
+    with _driven_daemons_lock:
+        retired = state is not None and _managed_harness_daemons.get(daemon_identity(env)) is not state
+    if not retired:
+        _reload_if_republished(env, generation)
+        _own_harness_daemon(env)
+
+
 def _take_real_profile_note(route_key: str) -> dict:
     """The fallback note for the first result this route returns after falling back, then nothing."""
     if route_key not in _real_profile_fallback or route_key in _real_profile_note_delivered:
@@ -807,7 +931,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         return tool_error("browser-harness is missing from Hermes's Python environment. "
                           "Run `hermes update` to re-sync it.")
 
-    env = _base_subprocess_env()
+    env = _base_subprocess_env(namespace=False)
     if session:
         if not _SESSION_RE.match(session):
             return tool_error(f"Invalid session name {session!r}: use 1-64 letters, digits, "
@@ -819,6 +943,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         return tool_error(route_err)
     if local_sidecar:
         env["BU_NAME"] = _sidecar_daemon_name(session)
+    managed = _namespace_exec_daemon(env)
+    reload_cmd = cmd
     _exec_route_is_sidecar[route_key] = local_sidecar
     local_engine = env.pop(_BOT_DESKTOP_BROWSER_SENTINEL, None)
     bot_desktop_browser = bool(local_engine)
@@ -848,9 +974,9 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     def dispatch() -> dict[str, Any]:
         _attach_vault_supervisor(env, task_id)
-        with _driven_daemons_lock:
-            daemon = daemon_identity(env)
-            _driven_daemons[daemon] = hermes_home_key()
+        if state is None:
+            with _driven_daemons_lock:
+                _driven_daemons[daemon_identity(env)] = hermes_home_key()
         # The first call starts the daemon and may run long (navigation, user code): own it as soon as
         # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
         from agent.periodic_scheduler import schedule
@@ -858,8 +984,11 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         try:
             return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
         except subprocess.TimeoutExpired:
+            owning.cancel(wait=5)
+            stopped = state is not None and _reload_managed_harness_locked(daemon_identity(env), state)
+            detail = "The Hermes-owned daemon was stopped" if stopped else "The daemon may still be working"
             return {"error_result": tool_error(
-                f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
+                f"browser-use exec timed out after {timeout}s. {detail}; retry "
                 f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
                 "append to workspace files — anything already written to the workspace is preserved."
             )}
@@ -869,13 +998,13 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
             owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
             _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
 
-    if bot_desktop_browser:
-        from browser.session import run_fenced
-        dispatched = run_fenced({"features": {"local": True}}, dispatch)
-    else:
-        dispatched = dispatch()
-    _reload_if_republished(env, generation)
-    _own_harness_daemon(env)
+    with _managed_harness_operation(managed, env, reload_cmd) as state:
+        if bot_desktop_browser:
+            from browser.session import run_fenced
+            dispatched = run_fenced({"features": {"local": True}}, dispatch)
+        else:
+            dispatched = dispatch()
+        _finish_harness_operation(env, generation, state)
     if "proc" not in dispatched:
         if "error_result" in dispatched:
             return dispatched["error_result"]
