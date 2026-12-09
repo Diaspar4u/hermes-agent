@@ -8,6 +8,7 @@ so ``patch("gateway.run.X")`` keeps intercepting them at call time.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import json
 import logging
@@ -296,6 +297,19 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if not isinstance(workers, dict):
             return 0
         return sum(1 for future in list(workers) if not future.done())
+
+    @staticmethod
+    def _quiesce_default_executor(drain_timeout: float) -> int:
+        """Seal the default pool and count threads still able to write through a cancelled caller."""
+        executor = getattr(asyncio.get_running_loop(), "_default_executor", None)
+        if not isinstance(executor, concurrent.futures.ThreadPoolExecutor):
+            return 0
+        executor.shutdown(wait=False, cancel_futures=True)
+        workers = list(executor._threads)
+        deadline = time.monotonic() + drain_timeout
+        for worker in workers:
+            worker.join(max(0.0, deadline - time.monotonic()))
+        return sum(worker.is_alive() for worker in workers)
 
     def _track_deferred_agent_worker(self, future: asyncio.Future, agent: Any) -> None:
         """Expose an executor worker to drain/interrupt until it really exits."""
@@ -1936,25 +1950,16 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     def _stop_quiesce_and_close_session_dbs(self, timeout: float, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Quiesce the executor, then close SessionDB handles only if no worker is still live."""
         from gateway.run import GatewayRunner, _EXECUTOR_QUIESCE_TIMEOUT
-        # Quiesce the thread pool BEFORE closing session DBs: a late executor write after
-        # SessionDB.close() checkpointed the WAL reopens the handle and splits the WAL generation
-        # (close-time corruption). Clamped to the remaining watchdog leash minus 1s for the close.
-        # This used to run *after* the close block below, which left two holes: (a) `_executor_closing` was
-        # still False during the close, so any coroutine reaching `_run_in_executor_with_context` minted a
-        # brand-new pool and ran more blocking DB work against handles that had just been closed; (b)
-        # cancelling `self._background_tasks` above does not stop a `run_in_executor` future that already
-        # started — the task dies, the worker thread keeps writing. Either way a write lands after
-        # `SessionDB.close()`, which has already checkpointed the WAL and let SQLite unlink the sidecar. The
-        # late write silently reopens the handle (#94736) and mints a fresh WAL generation behind that
-        # checkpoint, so teardown checkpoints the same file a second time from a connection the shutdown log
-        # never accounts for — the close-time page-write damage in #101093 and the split WAL generation in
-        # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus a
-        # second for the close itself), so a stuck worker can never cost us the post-close cleanup window
-        # (#82161).
+        # Seal both pools before SQLite close: cancelled callers can leave writers alive, and a late
+        # write reopens the handle behind its WAL checkpoint (#94736, #101093, #101064). Share one
+        # watchdog-clamped wait budget, retaining one second for close and post-close cleanup (#82161).
         _exec_quiesce_budget = max(
             0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0),
         )
+        _quiesce_deadline = time.monotonic() + _exec_quiesce_budget
         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
+        _exec_live += GatewayShutdownMixin._quiesce_default_executor(
+            max(0.0, _quiesce_deadline - time.monotonic()))
         if _exec_live:
             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
             # SQLite recover from its WAL on next open (at worst a transient "database is locked").
@@ -1965,13 +1970,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             )
             return
         logger.info("Shutdown phase: executor quiesced at +%.2fs", ctx.elapsed())
-        # Cron jobs (scheduler pool), API-server runs (their own unbounded executor, never joined at disconnect)
-        # and deferred hygiene workers (the loop's default executor) never touch self._executor, so the join above
-        # cannot see them. A writer that outlived the drain is mid-write for the same #101093 reasons; the drain
-        # spent its budget, so no second wait — leave the handles open (#102198). The API count is the snapshot
-        # taken before the adapters were released; a run whose handler task was cancelled at disconnect
-        # has already left it, so that term under-counts — the live worker-scoped count below covers
-        # the cancelled-handler case (#116535).
+        # Keep external worker fences; handler snapshots miss cancelled callers (#102198, #116535).
         _cron_live = self._active_cron_job_count()
         _api_live = ctx.api_live
         _api_worker_live = self._active_api_worker_count()
@@ -2053,7 +2052,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         else:
             self._update_runtime_status("stopped", self._exit_reason)
         try:
-            from gateway.status import flush_runtime_status_async
+            from gateway.status import flush_runtime_status
             # Never outlive the launchd exit budget (``_launchd_exit_timeout_s`` is set by the
             # supervised-restart path when it exists; a plain 2 s bound otherwise). The cap only
             # applies to signal-driven stops — a programmatic stop is not racing the supervisor.
@@ -2062,7 +2061,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             signal_stop = getattr(self, "_stop_requested_by_signal", False)
             if signal_stop and isinstance(budget, (int, float)) and budget > 0:
                 flush_timeout = max(0.0, min(flush_timeout, budget - ctx.elapsed()))
-            if not await flush_runtime_status_async(timeout=flush_timeout):
+            # The close fence sealed the default executor; flush on this thread within the same budget.
+            if not flush_runtime_status(timeout=flush_timeout):
                 logger.warning("Timed out flushing terminal gateway runtime status")
         except Exception:
             logger.debug("Failed to flush terminal gateway runtime status", exc_info=True)
