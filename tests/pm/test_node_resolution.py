@@ -224,6 +224,7 @@ def npm_consumers(npm_probe, tmp_path, monkeypatch):
     from plugins.platforms.photon import adapter as photon, cli
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
+    monkeypatch.setattr("plugins.platforms.whatsapp.adapter.lazy_installs_allowed", lambda: True)
     home, _node, _binary, _publish = npm_probe
     bridge = tmp_path / "bridge"
     bridge.mkdir()

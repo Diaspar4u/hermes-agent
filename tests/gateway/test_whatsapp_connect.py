@@ -77,7 +77,7 @@ def _connect_patches(mock_proc, mock_fh):
         patch("plugins.platforms.whatsapp.adapter.check_whatsapp_requirements", return_value=True),
         patch.object(Path, "exists", return_value=True),
         patch.object(Path, "mkdir", return_value=None),
-        patch("subprocess.run", return_value=MagicMock(returncode=0)),
+        patch("plugins.platforms.whatsapp.adapter.whatsapp_bridge_dependencies_fresh", return_value=True),
         patch("plugins.platforms.whatsapp.adapter.spawn_owned", return_value=mock_proc),
         patch("builtins.open", return_value=mock_fh),
         patch("plugins.platforms.whatsapp.adapter._load_or_create_bridge_token", return_value="t" * 43),
@@ -247,6 +247,7 @@ class TestConnectCleanup:
         with patch("plugins.platforms.whatsapp.adapter.check_whatsapp_requirements", return_value=True), \
              patch.object(Path, "exists", autospec=True, side_effect=_path_exists), \
              patch("subprocess.run", return_value=install_result), \
+             patch("plugins.platforms.whatsapp.adapter.lazy_installs_allowed", return_value=True), \
              patch("gateway.status.acquire_scoped_lock", return_value=(True, None)), \
              patch("gateway.status_scoped_locks.release_scoped_lock") as mock_release:
             result = await adapter.connect()

@@ -129,6 +129,7 @@ def _setup_bridge_dir(tmp_path: Path) -> Path:
     (bridge_dir / "bridge.js").write_text("// current bridge code\n", encoding="utf-8")
     (bridge_dir / "bridge_auth.js").write_text("// current auth code\n", encoding="utf-8")
     (bridge_dir / "package.json").write_text('{"name": "bridge"}\n', encoding="utf-8")
+    (bridge_dir / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
     session_path = tmp_path / "session"
     session_path.mkdir()
     (session_path / "creds.json").write_text("{}", encoding="utf-8")
@@ -137,14 +138,30 @@ def _setup_bridge_dir(tmp_path: Path) -> Path:
 
 
 def _fresh_node_modules(bridge_dir: Path) -> None:
-    """Create node_modules with a stamp matching the current package.json."""
-    from plugins.platforms.whatsapp.adapter import _file_content_hash
+    """Model explicitly prepared dependencies, not a lazy install at gateway startup."""
+    from gateway.platforms.whatsapp_common import record_whatsapp_bridge_dependency_fingerprint
 
-    nm = bridge_dir / "node_modules"
-    nm.mkdir()
-    (nm / ".hermes-pkg-hash").write_text(
-        _file_content_hash(bridge_dir / "package.json")
-    )
+    (bridge_dir / "node_modules").mkdir()
+    assert record_whatsapp_bridge_dependency_fingerprint(bridge_dir)
+
+
+def test_a_lockfile_only_change_blocks_lazy_install_when_denied(tmp_path, monkeypatch):
+    from gateway.platforms.whatsapp_common import whatsapp_bridge_dependencies_fresh
+    from plugins.platforms.whatsapp import adapter as whatsapp
+
+    bridge = _setup_bridge_dir(tmp_path)
+    _fresh_node_modules(bridge)
+    adapter = _make_adapter(bridge_script=str(bridge / "bridge.js"), session_path=tmp_path / "session")
+    npm = MagicMock()
+    monkeypatch.setattr(whatsapp.subprocess, "run", npm)
+    monkeypatch.setattr(whatsapp, "lazy_installs_allowed", lambda: False)
+    assert adapter._ensure_bridge_deps(bridge)
+    assert whatsapp_bridge_dependencies_fresh(bridge)
+    (bridge / "package-lock.json").write_text('{"lockfileVersion": 3, "packages": {}}\n', encoding="utf-8")
+    assert not whatsapp_bridge_dependencies_fresh(bridge)
+    assert not adapter._ensure_bridge_deps(bridge)
+    assert adapter.fatal_error_code == "whatsapp_bridge_deps_not_prepared"
+    npm.assert_not_called()
 
 
 
