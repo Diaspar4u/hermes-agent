@@ -55,18 +55,26 @@ def fake_hermes(tmp_path, monkeypatch):
 
 class TestWriteFileCrossProfileGuard:
 
-    def test_cross_profile_write_allowed_guard_retired(self, fake_hermes):
-        """Guard RETIRED (maintainer decision): profiles are not isolated —
-        the same OS user owns every profile dir and the terminal tool
-        always could write them. Cross-profile writes now succeed; the
-        system prompt's profile hint is the only steering."""
+    def test_cross_profile_write_refused_without_explicit_bypass(self, fake_hermes):
+        """The retained downstream soft guard refuses another profile's state."""
         from tools.file_tools import read_file_tool, write_file_tool
         target = fake_hermes["root"] / "skills" / "shared-skill" / "SKILL.md"
         assert not json.loads(read_file_tool(str(target))).get("error")
-        result_json = write_file_tool(str(target), "cross-profile write, allowed")
+        original = target.read_text()
+        result_json = write_file_tool(str(target), "cross-profile write, refused")
         result = json.loads(result_json)
-        assert not result.get("error"), f"guard retired; write must succeed: {result}"
-        assert target.read_text() == "cross-profile write, allowed"
+        assert "Cross-profile write blocked" in result.get("error", ""), result
+        assert target.read_text() == original
+
+    def test_explicit_bypass_and_own_profile_writes(self, fake_hermes):
+        from tools.file_tools import read_file_tool, write_file_tool
+        foreign = fake_hermes["root"] / "skills" / "shared-skill" / "SKILL.md"
+        read_file_tool(str(foreign))
+        assert not json.loads(write_file_tool(str(foreign), "approved", cross_profile=True)).get("error")
+        own = fake_hermes["sec_home"] / "skills" / "own.md"
+        assert not json.loads(write_file_tool(str(own), "own profile")).get("error")
+        assert foreign.read_text() == "approved"
+        assert own.read_text() == "own profile"
 
 # ---------------------------------------------------------------------------
 # patch
@@ -88,11 +96,8 @@ class TestPatchCrossProfileGuard:
         assert not result.get("error"), f"cross_profile still handler-accepted (compat): {result}"
         assert "user-directed update." in target.read_text()
 
-    def test_v4a_patch_writes_through_guard_retired(self, fake_hermes):
-        """V4A patch to a cross-profile path succeeds (guard retired).
-        V4A patches embed target paths in the patch body; path extraction
-        for the surviving mirror guards still runs, but cross-profile
-        targets are no longer refused."""
+    def test_v4a_patch_refuses_foreign_path(self, fake_hermes):
+        """The embedded V4A destination is checked before any write."""
         from tools.file_tools import patch_tool
         target = fake_hermes["root"] / "skills" / "shared-skill" / "SKILL.md"
         v4a = (
@@ -105,8 +110,16 @@ class TestPatchCrossProfileGuard:
         )
         result_json = patch_tool(mode="patch", patch=v4a)
         result = json.loads(result_json)
-        assert not result.get("error"), f"guard retired; V4A must succeed: {result}"
-        assert "v4a cross-profile write, allowed." in target.read_text()
+        assert "Cross-profile write blocked" in result.get("error", ""), result
+        assert "default copy." in target.read_text()
+
+    def test_plain_patch_refuses_other_named_profile(self, fake_hermes):
+        from tools.file_tools import patch_tool
+        target = fake_hermes["coder_home"] / "skills" / "other.md"
+        target.write_text("original")
+        result = json.loads(patch_tool(path=str(target), old_string="original", new_string="changed"))
+        assert "Cross-profile write blocked" in result.get("error", ""), result
+        assert target.read_text() == "original"
 
 # ---------------------------------------------------------------------------
 # skill_manage — error message naming other profile (item D)

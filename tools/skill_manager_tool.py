@@ -351,13 +351,13 @@ def _skill_not_found_error(name: str, suffix: str = "") -> str:
         other_profile, other_path = others[0]
         base += (
             f" A skill by that name exists in profile '{other_profile}' ({other_path}). To edit "
-            f"it, switch profiles (`hermes -p {other_profile}`) or edit the file directly "
-            f"(file tools / terminal).")
+            f"it, switch profiles (`hermes -p {other_profile}`), or use file tools with "
+            f"cross_profile=True only after explicit user direction.")
     elif others:
         names = ", ".join(f"'{p}'" for p, _ in others)
         base += (
             f" Skills by that name exist in other profiles: {names}. Switch profiles (`hermes -p "
-            f"<name>`) to edit there, or edit the files directly (file tools / terminal).")
+            f"<name>`) to edit there, or use file tools with cross_profile=True after explicit user direction.")
     else:
         base += " Use skills_list() to see available skills."
     return base + suffix

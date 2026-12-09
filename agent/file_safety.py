@@ -651,6 +651,44 @@ def _resolve_active_profile_name() -> str:
     return parts[0] if parts else "default"
 
 
+PROFILE_SCOPED_AREAS = ("skills", "plugins", "cron", "memories")
+
+
+def classify_cross_profile_target(path: str) -> Optional[dict]:
+    """Name the owner of another profile's scoped state, resolving symbolic links first."""
+    target = _resolve_target(path)
+    if target is None:
+        return None
+    try:
+        parts = target.relative_to(_hermes_root_path().resolve()).parts
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if parts and parts[0] in PROFILE_SCOPED_AREAS:
+        owner, area = "default", parts[0]
+    elif len(parts) >= 3 and parts[0] == "profiles" and parts[2] in PROFILE_SCOPED_AREAS:
+        owner, area = parts[1], parts[2]
+    else:
+        return None
+    active = _resolve_active_profile_name()
+    if owner == active:
+        return None
+    return {"active_profile": active, "target_profile": owner, "area": area, "target_path": str(target)}
+
+
+def get_cross_profile_warning(path: str) -> Optional[str]:
+    """Retained downstream soft guard; this is not an OS security boundary."""
+    info = classify_cross_profile_target(path)
+    if info is None:
+        return None
+    return (
+        f"Cross-profile write blocked by soft guard: {info['target_path']} belongs to Hermes profile "
+        f"{info['target_profile']!r}, but this agent runs as {info['active_profile']!r}. "
+        f"Editing that profile's {info['area']}/ affects its future sessions, not this one. "
+        "After explicit user direction, retry with cross_profile=True. "
+        "This is defense-in-depth, not a security boundary."
+    )
+
+
 # --- Sandbox-mirror write guard ---
 # Non-local terminal backends bind a sandbox-local dir to the container's $HOME:
 #   <HERMES_HOME>/profiles/<name>/sandboxes/<backend>/<task>/home/.hermes/...

@@ -531,7 +531,8 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
         f"under {_home_str}/profiles/<name>/. Each profile has its own skills/, "
         "plugins/, cron/, and memories/ that affect a different session than "
         "this one. Do not modify another profile's skills/plugins/cron/memories "
-        "unless the user explicitly directs you to."
+        "unless the user explicitly directs you to. The soft write guard blocks these by default; "
+        "pass cross_profile=True only after explicit direction."
     )
     expected = "\n\n".join((
         "IDENTITY",

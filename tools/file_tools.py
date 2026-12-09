@@ -930,9 +930,8 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                     session_id: str | None = None) -> str:
     """Write content to a file.
 
-    ``cross_profile`` bypasses the sandbox-mirror lost-write guards only
-    (unadvertised in the schema; the mirror rejection error teaches it — the
-    cross-PROFILE guard it was named for no longer exists).
+    ``cross_profile`` bypasses the soft profile/mirror guards after explicit user direction;
+    sensitive-path, protected-instruction and ordinary approval guards still apply.
     """
     # write_file checks the binary-document guard before the mirror guard.
     err = (_check_sensitive_path(path, task_id)
@@ -1028,9 +1027,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
     """Patch files with a find-and-replace or a V4A patch, told apart by the arguments
     (``patch_shape``).
 
-    ``mode`` and ``cross_profile`` are unadvertised: ``mode`` only breaks a tie when a call
-    carries both shapes, and ``cross_profile`` has ``write_file``'s semantics (mirror-guard
-    bypass only).
+    The unadvertised ``mode`` only breaks a tie when both shapes are present.
+    ``cross_profile`` has the same semantics as in ``write_file``.
     """
     shape = patch_shape({"mode": mode, "path": path, "old_string": old_string, "patch": patch})
     if shape is None:
@@ -1299,11 +1297,11 @@ WRITE_FILE_SCHEMA = {
         "properties": {
             "path": {"type": "string", "description": "Path to the file to write (will be created if it doesn't exist, overwritten if it does)"},
             "content": {"type": "string", "description": "Complete content to write to the file"},
-            # NOTE: the handler still accepts `cross_profile` (bool) — it now
-            # bypasses only the #32049 sandbox-mirror lost-write guards, whose
-            # rejection error teaches it. Unadvertised: the cross-PROFILE
-            # guard it was named for was removed (profiles are not isolated,
-            # maintainer decision), and mirror hits are rare + self-teaching.
+            "cross_profile": {
+                "type": "boolean",
+                "description": "Bypass the profile soft guard only after explicit user direction to edit another profile's skills/plugins/cron/memories.",
+                "default": False,
+            },
         },
         "required": ["path", "content"]
     }
@@ -1344,8 +1342,11 @@ PATCH_SCHEMA: dict[str, Any] = {
                 "description": "Replace all occurrences instead of requiring a unique match",
                 "default": False,
             },
-            # NOTE: handler still accepts `cross_profile` — see write_file's
-            # NOTE (mirror-guard bypass only; unadvertised by design).
+            "cross_profile": {
+                "type": "boolean",
+                "description": "Bypass the profile soft guard only after explicit user direction to edit another profile's skills/plugins/cron/memories.",
+                "default": False,
+            },
             # NOTE: handler still accepts `patch` (V4A) from ANY model — the
             # schema just doesn't advertise it off-family. A legacy `mode`
             # is accepted and only breaks a tie (patch_parser.patch_shape).
