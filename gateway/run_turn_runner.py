@@ -369,7 +369,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             try:
                 from gateway.stream_consumer import GatewayStreamConsumer
                 adapter = self._runner._delivery_adapter_for(ctx.source)
-                if adapter:
+                if getattr(adapter, "REQUIRES_ATOMIC_FINAL", False) is True:
+                    want_interim_messages = False  # let native delivery send the full terminal reply once
+                elif adapter:
                     supports_incremental_stream = (
                         getattr(adapter, "SUPPORTS_MESSAGE_EDITING", True)
                         or bool(getattr(adapter, "SUPPORTS_NATIVE_STREAMING", False))
