@@ -585,12 +585,11 @@ class GatewayBusySessionMixin:
         if not text.strip():
             return text
         import json
-        from gateway.session import label_shared_sender
+        from gateway.session import label_shared_sender, runner_session_isolation_kwargs
 
         source = event.source
         text = label_shared_sender(
-            source, text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
-            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
+            source, text, **runner_session_isolation_kwargs(self, source))
         origin = {
             "platform": source.platform.value,
             **{key: getattr(source, key) for key in (

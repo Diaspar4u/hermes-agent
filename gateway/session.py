@@ -666,6 +666,40 @@ def build_channel_continuity_note(entry: SessionEntry, source: SessionSource) ->
     )
 
 
+def effective_session_thread_id(source: SessionSource) -> Optional[str]:
+    """The real thread, or the prospective non-DM thread used by the key."""
+    return source.thread_id or (None if source.chat_type == "dm" else getattr(source, "prospective_thread_id", None))
+
+
+def effective_session_chat_type(source: SessionSource) -> str:
+    return "thread" if effective_session_thread_id(source) and not source.thread_id else source.chat_type
+
+
+def session_isolation_kwargs(config: Any, source: SessionSource, *, extra=None) -> dict[str, bool]:
+    """A platform override wins over its runtime profile's defaults, even when false."""
+    if extra is None:
+        platform = (getattr(config, "platforms", None) or {}).get(source.platform)
+        extra = getattr(platform, "extra", None)
+    extra = extra if isinstance(extra, dict) else {}
+    return {name: extra.get(name, getattr(config, name, default)) for name, default in (
+        ("group_sessions_per_user", True), ("thread_sessions_per_user", False),
+    )}
+
+
+def store_session_isolation_kwargs(store: Any, source: SessionSource, *, config=None, extra=None) -> dict[str, bool]:
+    resolver = getattr(store, "_session_isolation_kwargs", None)
+    if callable(resolver):
+        policy = resolver(source)
+        if isinstance(policy, dict):
+            return policy
+    return session_isolation_kwargs(config, source, extra=extra)
+
+
+def runner_session_isolation_kwargs(runner: Any, source: SessionSource) -> dict[str, bool]:
+    return store_session_isolation_kwargs(getattr(runner, "session_store", None), source,
+                                         config=getattr(runner, "config", None))
+
+
 def is_shared_multi_user_session(
     source: SessionSource, *, group_sessions_per_user: bool = True,
     thread_sessions_per_user: bool = False,
@@ -676,7 +710,7 @@ def is_shared_multi_user_session(
         return False
     if getattr(source, "shared_session", False):
         return True
-    return not (thread_sessions_per_user if source.thread_id else group_sessions_per_user)
+    return not (group_sessions_per_user and (thread_sessions_per_user or not effective_session_thread_id(source)))
 
 
 def label_shared_sender(
@@ -770,8 +804,8 @@ def build_session_key(
     # Discord auto-thread continuity: key a channel-initiating message on the thread it WILL be
     # delivered into (prospective_thread_id), and normalize the chat_type slot to "thread" so
     # in-thread follow-ups byte-match. A real thread_id always wins. DMs use thread_id only.
-    thread_id = source.thread_id or (None if is_dm else source.prospective_thread_id)
-    chat_type_slot = "thread" if thread_id and not source.thread_id else source.chat_type
+    thread_id = effective_session_thread_id(source)
+    chat_type_slot = effective_session_chat_type(source)
     if is_dm:
         # No chat_id: fall back to the sender id before the bare per-platform sink, or every
         # chat_id-less DM shares one agent.
@@ -870,6 +904,7 @@ class SessionStore(
     def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None):
         self.sessions_dir = sessions_dir
         self.config = config
+        self._profile_configs: dict[str, GatewayConfig] = {}
         self._entries: dict[str, SessionEntry] = {}
         self._loaded = False
         # A fallback-only initial load is reconciled with state.db once the handle recovers.
@@ -1571,10 +1606,7 @@ def build_session_context(
 ) -> SessionContext:
     """Build a full session context (for system prompt injection)."""
     connected = config.get_connected_platforms()
-    shared = is_shared_multi_user_session(
-        source, group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
-        thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
-    )
+    shared = is_shared_multi_user_session(source, **session_isolation_kwargs(config, source))
     actor = event if getattr(event, "user_id", None) is not None else source
     context = SessionContext(
         source=source, connected_platforms=connected, shared_multi_user_session=shared,

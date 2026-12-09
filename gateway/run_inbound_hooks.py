@@ -22,7 +22,7 @@ from typing import Optional, Tuple
 from agent.i18n import t
 from gateway.platforms.event import MessageEvent
 from gateway.run_compression_hold import hold_for_inflight_compression
-from gateway.session import SessionSource, build_session_context
+from gateway.session import SessionSource, build_session_context, is_shared_multi_user_session, runner_session_isolation_kwargs
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -392,6 +392,7 @@ class GatewayInboundHooksMixin:
             session_entry = await self.async_session_store.lookup_by_session_key(
                 self._session_key_for_source(source))
         _plugin_context = build_session_context(source, self.config, session_entry)
+        _plugin_context.shared_multi_user_session = is_shared_multi_user_session(source, **runner_session_isolation_kwargs(self, source))
         if session_entry is None:
             _plugin_context.session_key = self._session_key_for_source(source)
         user_args = event.get_command_args().strip() if args is None else args
