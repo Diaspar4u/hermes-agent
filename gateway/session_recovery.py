@@ -10,7 +10,7 @@ import math
 import threading
 from dataclasses import replace
 from datetime import datetime
-from gateway.config import Platform
+from gateway.config import GatewayConfig, Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -33,6 +33,9 @@ def _origin_json(source) -> Optional[str]:
 
 class SessionRecoveryMixin:
     """SessionStore durable-row recovery and the SQLite side of routing transitions."""
+
+    if TYPE_CHECKING:
+        config: GatewayConfig
 
     def _poisoned_route_owner(self, session_key: str, session_id: str) -> Optional[str]:
         """The chat session a delegate child took *session_key*'s route from, or None. Read-only.
@@ -136,6 +139,11 @@ class SessionRecoveryMixin:
         ``agent:<ns>:`` namespace (#74285). Rows with no key namespace stay adoptable in both modes
         (legacy/keyless data owned by this store).
         """
+        if durable_profile := str(recovered.get("profile_name") or "").strip():
+            if getattr(self.config, "multiplex_profiles", False):
+                requested_profile = self._profile_from_session_key(requested_session_key)
+                return requested_profile is None or durable_profile == requested_profile
+            return durable_profile == self._active_profile_name()
         recovered_key = str(recovered.get("session_key") or "")
         if not recovered_key or recovered_key == requested_session_key:
             return True
@@ -147,6 +155,12 @@ class SessionRecoveryMixin:
             return requested_profile is None or recovered_profile == requested_profile
         return recovered_profile == self._active_profile_name()
 
+    def _session_isolation_kwargs(self, source: SessionSource) -> dict[str, bool]:
+        from gateway.session import session_isolation_kwargs
+        profile = self._resolve_profile_for_key(source)
+        config = getattr(self, "_profile_configs", {}).get(profile, self.config) if profile else self.config
+        return session_isolation_kwargs(config, source)
+
     def _generate_session_key(self, source: SessionSource, key_source: Optional[SessionSource] = None) -> str:
         """Session key for *source* (profile from *source*; key from *key_source* if given)."""
         from gateway.session import build_session_key
@@ -154,9 +168,7 @@ class SessionRecoveryMixin:
         keyed = key_source if key_source is not None else source
         return build_session_key(
             dm_thread_key_source(keyed, telegram_extra_for(keyed, self.config), lambda: session_db_for_source(self, keyed)),
-            group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
-            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
-            profile=self._resolve_profile_for_key(source))
+            profile=self._resolve_profile_for_key(source), **self._session_isolation_kwargs(source))
 
     def _legacy_slack_session_key(self, source: SessionSource) -> Optional[str]:
         """Pre-workspace Slack key for an explicitly scoped source. Deliberately Slack-only: an
@@ -225,12 +237,13 @@ class SessionRecoveryMixin:
         """Query one durable gateway session row. Scoped Slack lookups disable SessionDB's
         platform/chat/user fallback: that tuple has no workspace id and could revive another team's
         session; the caller performs one explicit exact lookup of the old unscoped key instead."""
+        from gateway.session import effective_session_chat_type, effective_session_thread_id
         return self._peer_row(
             self._persistence_for_key(session_key), source=source.platform.value, session_key=session_key,
             user_id=source.user_id,
             chat_id=source.chat_id if allow_peer_fallback else None,
-            chat_type=source.chat_type if allow_peer_fallback else None,
-            thread_id=source.thread_id, raise_on_lookup_error=raise_on_lookup_error)
+            chat_type=effective_session_chat_type(source) if allow_peer_fallback else None,
+            thread_id=effective_session_thread_id(source), raise_on_lookup_error=raise_on_lookup_error)
 
     @staticmethod
     def _peer_row(store, *, source: str, session_key: str, raise_on_lookup_error: bool = False,
@@ -252,7 +265,7 @@ class SessionRecoveryMixin:
         row = found.session
         return {"id": row.session_id, "session_key": row.session_key, "started_at": row.started_at,
                 "last_activity_at": row.last_activity_at, "message_count": row.message_count,
-                "_has_messages": found.has_messages,
+                "_has_messages": found.has_messages, "profile_name": row.profile_name,
                 "origin_json": None if row.origin is None else json.dumps(dict(row.origin))}
 
     def resolve_session_id_for_key(
@@ -404,13 +417,14 @@ class SessionRecoveryMixin:
         store = self._persistence_for_key(session_key)
         if store is None or not source:
             return
+        from gateway.session import effective_session_chat_type, effective_session_thread_id
         from gateway.session_api import api_storage_source
         from gateway.session_a2a import storage_source
         from gateway.session_identity import transport_profile_of
         from gateway.session_route_recovery import _messaging_platform
         peer = dict(
             source=storage_source(store, source, session_id, api_storage_source(store, session_id, source.platform.value)), user_id=source.user_id, session_key=session_key,
-            chat_id=source.chat_id, chat_type=source.chat_type, thread_id=source.thread_id)
+            chat_id=source.chat_id, chat_type=effective_session_chat_type(source), thread_id=effective_session_thread_id(source))
         try:
             store.routing.record_session_peer(
                 session_id, **peer, display_name=display_name or source.chat_name,

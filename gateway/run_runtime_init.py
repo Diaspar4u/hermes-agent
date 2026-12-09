@@ -43,6 +43,7 @@ class GatewayRuntimeInitMixin:
             has_active_processes_fn=lambda key: process_registry.has_active_for_session(
                 key))
         # Loop-side boundary: sync helpers use ``session_store`` directly; async handlers await this facade.
+        self.session_store._profile_configs = getattr(self, "_profile_configs", self.session_store._profile_configs)
         self._async_session_store = AsyncSessionStore(self.session_store)
         self.delivery_router = DeliveryRouter(self.config)
 
