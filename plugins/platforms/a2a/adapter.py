@@ -277,6 +277,10 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
 class A2AAdapter(BasePlatformAdapter):
     """Inbound A2A server adapter."""
 
+    # The RPC waiter resolves on its first notify send, not on a preview or a reply chunk.
+    SUPPORTS_MESSAGE_EDITING = False
+    REQUIRES_ATOMIC_FINAL = True
+
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("a2a"))
         extra = getattr(config, "extra", {}) or {}

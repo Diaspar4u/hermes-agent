@@ -6,14 +6,19 @@ gates (the normal turn path and the proxy path).
 """
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import gateway.run as gateway_run
-from gateway.config import GatewayConfig, Platform, StreamingConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig, StreamingConfig
+from gateway.platforms.event import MessageEvent
 from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
+from gateway.session_ingress import deliver_response
+from plugins.platforms.a2a import protocol
+from plugins.platforms.a2a.adapter import A2AAdapter
 
 
 class _Consumer:
@@ -72,3 +77,43 @@ def test_proxy_stream_consumer_follows_the_profile_running_the_turn(monkeypatch,
     consumer = GatewayTurnMixin._proxy_stream_consumer(
         _runner(host, served, multiplex=multiplex), _source(profile), None, None, lambda: True)
     assert (consumer is not None) is expect
+
+
+@pytest.mark.asyncio
+async def test_a2a_uses_one_unsplit_native_final_with_streaming_and_commentary_enabled(monkeypatch):
+    monkeypatch.setattr("gateway.stream_consumer.GatewayStreamConsumer", _Consumer)
+    source = SessionSource(platform=Platform("a2a"), chat_id="a2a-context", chat_type="dm")
+    adapter = A2AAdapter(PlatformConfig(enabled=True))
+    runner = _runner(True, False, multiplex=False)
+    runner._delivery_adapter_for = lambda _source: adapter
+    ctx = SimpleNamespace(
+        mute_notification_reply=False, streaming_tts_consumer_holder=[None], user_config={},
+        resolve_display_setting=lambda *_args: None, scheduled_heartbeat=False,
+        interim_assistant_messages_enabled=True, source=source, _status_thread_metadata=None,
+        progress_queue=None, event_message_id="task-1", _run_still_current=lambda: True,
+        stream_consumer_holder=[None],
+    )
+    consumer, delta, _commentary, interim_enabled = TurnRunner(runner, ctx)._setup_stream_consumer("a2a")
+    assert (consumer, delta, interim_enabled) == (None, None, False)
+
+    pending = adapter._add_pending("task-1", source.chat_id)
+    sends = AsyncMock(wraps=adapter.send)
+    monkeypatch.setattr(adapter, "send", sends)
+    final = "Full reply. " * 1500 + "Final sentence."
+    await adapter.send(source.chat_id, "Working on it", metadata={"_interim_send": True})
+    assert not pending.done()
+    assert await deliver_response(adapter, MessageEvent(text="question", source=source), "test-session", final)
+    assert pending.result(timeout=0) == (protocol.STATE_COMPLETED, final)
+    finals = [call.kwargs["content"] for call in sends.await_args_list
+              if call.kwargs.get("metadata", {}).get("notify")]
+    assert finals == [final]
+
+
+def test_proxy_does_not_stream_to_a2a(monkeypatch):
+    monkeypatch.setattr("gateway.stream_consumer.GatewayStreamConsumer", _Consumer)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
+    source = SessionSource(platform=Platform("a2a"), chat_id="a2a-context", chat_type="dm")
+    adapter = A2AAdapter(PlatformConfig(enabled=True))
+    runner = _runner(True, False, multiplex=False)
+    runner._delivery_adapter_for = lambda _source: adapter
+    assert GatewayTurnMixin._proxy_stream_consumer(runner, source, None, None, lambda: True) is None
