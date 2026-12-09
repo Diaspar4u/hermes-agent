@@ -63,9 +63,32 @@ def borrowed_pool_root(provider: str) -> Optional[Path]:
 
 
 class CredentialPoolSelectionMixin:
+    if TYPE_CHECKING:
+        provider: str
+        _borrowed_root_ids: set[str]
+        _entries: list[PooledCredential]
+        _persisted_token_pairs: dict[str, tuple[Any, Any]]
+
+        def _find(self, predicate: Callable[[PooledCredential], bool]) -> Optional[PooledCredential]: ...
+        def _replace_entry(self, old: PooledCredential, new: PooledCredential) -> None: ...
+        def _persist(self, *, removed_ids: list[str] | None = None, status_cleared_ids: list[str] | None = None) -> None: ...
+        def _sync_entry_from_auth_store(self, entry: PooledCredential) -> PooledCredential: ...
+        def _replaces_failed_key(self, synced: PooledCredential, failed_key: str) -> bool: ...
+        def _refresh_entry_impl(self, entry: PooledCredential, *, force: bool,
+                                failed_key: str | None = None) -> PooledCredential | None: ...
+
     # The store's view of each row this pool owns, as last read or written (id -> health stamp), or None while it holds
     # rows it does not own (a profile reading the root's pool through the fallback), whose membership it never decides.
     _store_seen: Optional[dict] = None
+
+    @property
+    def _uncommitted_codex_ids(self) -> set[str]:
+        # Local failure only: a write failure is not evidence anyone else observed this rotation.
+        return self.__dict__.setdefault("_codex_uncommitted_rotation_ids", set())
+
+    def _rows_without_failed_rotations(self) -> Iterator[PooledCredential]:
+        failed = self._uncommitted_codex_ids
+        return (entry for entry in self._entries if entry.id not in failed)
 
     @contextlib.contextmanager
     def _store_synced(self, *, counters: bool = False) -> Iterator[None]:
@@ -216,6 +239,80 @@ class CredentialPoolSelectionMixin:
         self._lock.acquire()
         state.stores = self._enter_store_locks(state.timeout)
 
+    def _strict_codex_owner_row(self, entry: PooledCredential) -> PooledCredential | None:
+        """Read the exact pool row while the native active/owner locks are held."""
+        from agent.credential_pool import PooledCredential, _load_auth_store
+        from hermes_cli import auth as auth_mod
+        from hermes_cli.auth_codex import _pool_entries
+
+        owner = borrowed_pool_root(self.provider)
+        if owner is None and entry.id in self._borrowed_root_ids:
+            raise RuntimeError("Codex pool ownership changed; reload the credential pool")
+        rows = _pool_entries(_load_auth_store(owner), self.provider) or []
+        payload = auth_mod._entry_ids(rows).get(entry.id)
+        if payload is None:
+            if entry.id not in self._persisted_token_pairs:
+                return None  # A newly created in-memory row has no persisted generation yet.
+            raise RuntimeError("Codex pool row was removed; reload the credential pool")
+        if not any(auth_mod._credential_token_pair(payload)):
+            raise RuntimeError("Codex pool row has no token generation; reload the credential pool")
+        return PooledCredential.from_dict(self.provider, payload)
+
+    def _sync_locked_codex_entry(self, entry: PooledCredential) -> PooledCredential:
+        if entry.id in self._uncommitted_codex_ids:
+            raise OSError("Codex refresh rotation was not durably persisted")
+        stored = self._strict_codex_owner_row(entry)
+        if stored is not None:
+            pair = (stored.access_token, stored.refresh_token)
+            self._persisted_token_pairs[entry.id] = pair
+            if pair != (entry.access_token, entry.refresh_token) or stored.last_status != entry.last_status:
+                self._replace_entry(entry, stored)
+                entry = stored
+        return self._sync_entry_from_auth_store(entry)
+
+    def _refresh_locked_codex_entry(self, entry: PooledCredential, *, force: bool, failed_key: str | None,
+                                    allow_post: bool) -> PooledCredential | None:
+        synced = self._sync_locked_codex_entry(entry)
+        changed_pair = (synced.access_token, synced.refresh_token) != (entry.access_token, entry.refresh_token)
+        if changed_pair and (failed_key or not force):
+            old_key = failed_key or entry.runtime_api_key
+            if self._replaces_failed_key(synced, old_key):
+                return synced
+        return self._refresh_entry_impl(synced, force=force, failed_key=failed_key) if allow_post else None
+
+    def _persist_rotated_entry(self, entry: PooledCredential, updated: PooledCredential, *,
+                               clear_status: bool) -> PooledCredential:
+        ids = [updated.id] if clear_status else None
+        if self.provider != "openai-codex":
+            self._persist(status_cleared_ids=ids)
+            return self._find(lambda e: e.id == updated.id) or updated
+        return self._confirm_codex_rotation(entry, updated, ids)
+
+    def _confirm_codex_rotation(self, entry: PooledCredential, updated: PooledCredential,
+                                cleared_ids: list[str] | None) -> PooledCredential:
+        from agent.credential_pool import CREDENTIAL_PERSIST_FAILED_REASON, STATUS_DEAD
+
+        try:
+            # Contention may have dropped and reacquired store locks before this final write.
+            self._strict_codex_owner_row(entry)
+            try:
+                self._persist(status_cleared_ids=cleared_ids)
+            except OSError:
+                # An early write may already have saved the pair before we regained the pool lock.
+                logger.debug("Codex pool final write failed; checking the owner store", exc_info=True)
+            stored = self._strict_codex_owner_row(entry)
+            if stored and stored.refresh_token and stored.access_token and (
+                stored.access_token, stored.refresh_token
+            ) != (entry.access_token, entry.refresh_token):
+                self._replace_entry(updated, stored)
+                return stored
+        except (OSError, RuntimeError, ValueError):
+            logger.debug("Could not confirm a durable Codex rotation", exc_info=True)
+        self._uncommitted_codex_ids.add(entry.id)
+        self._replace_entry(updated, replace(entry, last_status=STATUS_DEAD,
+                                            last_error_reason=CREDENTIAL_PERSIST_FAILED_REASON))
+        raise OSError("Codex refresh rotation was not durably persisted")
+
     # ---- the Codex early-reopen quota probe (#43747) ----------------------
 
     def _codex_quota_probe_eligible(self, entry: PooledCredential) -> bool:
@@ -267,7 +364,7 @@ class CredentialPoolSelectionMixin:
         from hermes_cli.auth_codex import _codex_probe_refresh_due
         try:
             with self._refresh_locked(self._single_use_refresh_lock_timeout()):
-                synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
+                synced = self._sync_locked_codex_entry(entry)
                 if synced.last_status != STATUS_EXHAUSTED or not _codex_probe_refresh_due(
                         synced.access_token, synced.refresh_token):
                     return  # a peer rotated (or lifted) it, or the throttle holds
@@ -285,7 +382,7 @@ class CredentialPoolSelectionMixin:
                     self._commit_rotation(synced, replace(
                         live, access_token=rotated.access_token, refresh_token=rotated.refresh_token,
                         last_refresh=rotated.last_refresh), clear_status=False)
-        except (TimeoutError, OSError):  # a busy store or a failed save: the probe is optional, the request is not
+        except (TimeoutError, OSError, RuntimeError):  # unconfirmed rotation or unreadable owner: skip the optional probe
             logger.debug("%s pool: renewing a cooling row for the quota probe failed", self.provider, exc_info=True)
 
     def _adopt_store_rows(self, rows: dict[str, dict[str, Any]], *, counters: bool) -> None:

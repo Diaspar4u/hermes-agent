@@ -28,12 +28,14 @@ def _jwt(expires_in: float) -> str:
     return f"{part({'alg': 'none'})}.{part(claims)}.sig"
 
 
-def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_path, monkeypatch):
+@pytest.mark.parametrize("known_rejected_bearer", [False, True])
+def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_path, monkeypatch, known_rejected_bearer):
     home = tmp_path / "hermes"
     home.mkdir()
+    expired = _jwt(-60)
     (home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"openai-codex": [
         {"id": "m", "label": "m", "auth_type": "oauth", "priority": 0, "source": "manual:device_code",
-         "access_token": _jwt(-60), "refresh_token": "RT-0"}]}}), encoding="utf-8")
+         "access_token": expired, "refresh_token": "RT-0"}]}}), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     posted: list[str] = []
 
@@ -49,7 +51,7 @@ def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_
     first, second = load_pool("openai-codex"), load_pool("openai-codex")  # both hold RT-0 in memory
 
     assert first.select().refresh_token == "RT-0-next"
-    adopted = second.select()
+    adopted = second.try_refresh_matching(api_key_hint=expired) if known_rejected_bearer else second.select()
 
     assert posted == ["RT-0"]
     assert adopted is not None and adopted.refresh_token == "RT-0-next"
@@ -57,8 +59,8 @@ def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_
     assert (row["refresh_token"], row.get("last_status")) == ("RT-0-next", "ok")
 
 
-def test_a_failed_save_does_not_make_the_sync_replay_the_spent_token(tmp_path, monkeypatch):
-    """A borrowed row whose write-through failed keeps its rotated pair; the older disk row is not a peer's."""
+def test_a_failed_borrowed_save_never_leases_or_replays_the_grant(tmp_path, monkeypatch):
+    """The borrowed grant is not reusable after a rotation the owning store could not save."""
     root = tmp_path / "hermes-root"  # not $HOME/.hermes: the pytest seat-belt blocks root writes there
     profile = root / "profiles" / "coder"
     profile.mkdir(parents=True)
@@ -94,13 +96,15 @@ def test_a_failed_save_does_not_make_the_sync_replay_the_spent_token(tmp_path, m
     from agent.credential_pool import load_pool
     pool = load_pool("openai-codex")
     failing["on"] = True
-    assert pool.select().refresh_token == "RT-0-next"  # rotated in memory; the root write-through failed
+    with pytest.raises(OSError, match="not durably persisted"):
+        pool.select()
     failing["on"] = False
 
-    refreshed = pool.try_refresh_current()
-
-    assert posted == ["RT-0", "RT-0-next"]
-    assert refreshed is not None and refreshed.refresh_token == "RT-0-next-next"
+    assert pool.peek() is None
+    assert pool.try_refresh_matching(credential_id="m") is None
+    assert posted == ["RT-0"]
+    row = json.loads((root / "auth.json").read_text())["credential_pool"]["openai-codex"][0]
+    assert row["refresh_token"] == "RT-0" and row.get("last_error_reason") is None
 
 
 @pytest.mark.parametrize("gap", ["none", "disk_full", "peer_rotates"])

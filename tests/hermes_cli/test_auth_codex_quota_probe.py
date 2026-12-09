@@ -11,6 +11,7 @@ import base64
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -407,6 +408,27 @@ def test_resolver_refreshes_expired_token_before_probe(tmp_path, monkeypatch):
     entry = json.loads((hermes_home / "auth.json").read_text())["credential_pool"]["openai-codex"][0]
     assert entry["refresh_token"] == "rf-new"
     assert entry["last_status"] is None
+
+
+def test_quota_probe_does_not_use_a_rotation_when_final_save_fails(tmp_path, monkeypatch):
+    now = time.time()
+    home = tmp_path / "hermes"
+    store = _expired_jwt_pool_store(now)
+    _write_auth_store(home, store)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    before = (home / "auth.json").read_bytes()
+    entry = dict(store["credential_pool"]["openai-codex"][0])
+    attempts: list = []
+    _fake_refresh(monkeypatch, _jwt({"exp": now + 3600}), attempts)
+    monkeypatch.setattr(auth_mod, "atomic_json_write", MagicMock(side_effect=OSError(28, "No space left")))
+    probe = MagicMock()
+    monkeypatch.setattr(auth_codex, "_probe_codex_quota_restored", probe)
+
+    assert auth_codex._probe_codex_pool_entry_quota_restored(entry) is None
+    assert attempts == ["rf-old"]
+    assert entry == store["credential_pool"]["openai-codex"][0]
+    assert (home / "auth.json").read_bytes() == before
+    probe.assert_not_called()
 
 
 def test_pool_probe_refresh_keeps_a_grant_rotated_during_the_refresh(tmp_path, monkeypatch):

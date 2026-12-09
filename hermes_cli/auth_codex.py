@@ -991,21 +991,23 @@ def _rotate_expired_codex_pool_entry(entry: dict[str, Any]) -> Optional[str]:
                 if fresh:
                     disk_entry.update(fresh)
                     _save_auth_store(auth_store, target_path=target)
+                    return fresh["access_token"]
     except Exception:
         logger.debug("Failed to rotate the expired Codex pool row", exc_info=True)
-    return fresh["access_token"] if fresh else None
+    return None
 
 
 def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bool]:
     """``_probe_codex_quota_restored`` for a persisted pool entry, refreshing an expired token first."""
     token = _stripped(entry.get("access_token"))
-    rotated = _rotate_expired_codex_pool_entry(entry)
-    if rotated:
-        # Keep the caller's metadata in sync with the persisted row: the scoped cooldown clear
-        # below must match the row's current token, not the stale one that entered here.
-        token = entry["access_token"] = rotated
     if not token:
         return None
+    if _codex_access_token_is_expiring(token, 0):
+        token = _rotate_expired_codex_pool_entry(entry)
+        if not token:
+            return None
+        # The scoped cooldown clear must match the pair in the owning store.
+        entry["access_token"] = token
     # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
     return _probe_codex_quota_restored(token, base_url=_codex_pool_route_base_url(entry.get("base_url")))
 
