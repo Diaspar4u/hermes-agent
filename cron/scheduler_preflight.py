@@ -33,7 +33,7 @@ _TRANSIENT_NET_EXC_NAMES = frozenset({
     "ConnectError", "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout", "NetworkError",
     "TimeoutException", "ClientConnectorError", "ClientConnectorDNSError", "ServerTimeoutError",
     "ClientOSError"})
-_DNS_FAILURE_NEEDLES = ("nodename nor servname", "name or service not known")
+_DNS_FAILURE_NEEDLES = ("nodename nor servname", "name or service not known", "no such host")
 _TRANSIENT_OSERROR_NEEDLES = _DNS_FAILURE_NEEDLES + (
     "temporary failure in name resolution", "network is unreachable")
 _TRANSIENT_HTTP_NEEDLES = _TRANSIENT_OSERROR_NEEDLES + (

@@ -7,6 +7,7 @@ ladder never fires past its last rung.
 """
 
 from datetime import datetime, timedelta, timezone, UTC
+from types import SimpleNamespace
 
 import pytest
 
@@ -195,3 +196,29 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
     assert held == [True, True, True, False]
     # But a rung whose limit was edited down to the count does retire the job: send its notice.
     assert not ur.will_retry(dict(runs[1], repeat={"times": 1, "completed": 1}))
+
+
+_PROXY_DNS_ERROR = (
+    'HTTP 502: Upstream request failed: Post "https://api.anthropic.com:443/v1/messages": '
+    'dial tcp: lookup api.anthropic.com: no such host'
+)
+
+
+@pytest.mark.parametrize("message,api_calls,expected_retry", [
+    (_PROXY_DNS_ERROR, 0, True),
+    (_PROXY_DNS_ERROR, 1, False),
+    ("HTTP 502: upstream service unavailable", 0, False),
+])
+def test_proxy_dns_failure_retries_only_before_model_response(
+    tmp_cron_home, message, api_calls, expected_retry,
+):
+    error = RuntimeError(message)
+    agent = SimpleNamespace(session_api_calls=api_calls)
+    unreachable = ur.is_model_unreachable_failure(error, agent)
+    assert unreachable is expected_retry
+
+    job = create_job("nightly report", "every 24h")
+    assert mark_job_run(job["id"], False, str(error), model_unreachable=unreachable)
+    updated = get_job(job["id"])
+    assert updated is not None
+    assert (ur.STATE_KEY in updated) is expected_retry
