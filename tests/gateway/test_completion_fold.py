@@ -54,6 +54,23 @@ async def _discord_session(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_exact_completion_redelivery_preserves_the_queued_payload(tmp_path, monkeypatch):
+    authority, _human, complete, queued = await _discord_session(tmp_path, monkeypatch)
+    try:
+        await complete('proc_a')
+        before = queued()[-1]
+        await complete('proc_a')
+        history = authority.persistence.admissions.list(session_id=before.target_session_id, pending_only=False)
+        rows = [row for row in history if row.principal_id.startswith('automation:')]
+        assert len(rows) == 1
+        assert rows[0].admission_id == before.admission_id
+        assert rows[0].status == 'queued'
+        assert rows[0].payload == before.payload
+    finally:
+        authority.persistence.close()
+
+
+@pytest.mark.asyncio
 async def test_completions_queued_behind_a_turn_fold_into_one_turn(tmp_path, monkeypatch):
     authority, _human, complete, queued = await _discord_session(tmp_path, monkeypatch)
     try:
