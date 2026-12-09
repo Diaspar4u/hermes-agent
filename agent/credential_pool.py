@@ -1043,7 +1043,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         return next((e for e in self._entries if predicate(e)), None)
 
     def _current_unlocked(self) -> Optional[PooledCredential]:
-        if not self._current_id:
+        if not self._current_id or self._current_id in self._uncommitted_codex_ids:
             return None
         return self._find(lambda e: e.id == self._current_id)
 
@@ -1091,7 +1091,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # changes since this pool's last look (removals, benches) are taken first.
         with self._lock, self._store_synced():
             written = persist_pool_entries(
-                self.provider, [entry.to_dict() for entry in self._entries], removed_ids=removed_ids,
+                self.provider, [entry.to_dict() for entry in self._rows_without_failed_rotations()], removed_ids=removed_ids,
                 status_cleared_ids=status_cleared_ids, token_bases=self._persisted_token_pairs,
             )
             if written is not None:
@@ -1461,10 +1461,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # on the rules below; an unchanged one lets a late 401 take the bearer a sibling already rotated in memory.
         with self._refresh_locked(self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
-                synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
-                if synced is not entry and not force and not self._entry_needs_refresh(synced):
-                    return synced
-                return self._refresh_entry_impl(synced, force=force) if allow_post else None
+                return self._refresh_locked_codex_entry(entry, force=force, failed_key=failed_key, allow_post=allow_post)
             synced = self._sync_entry_from_pool_store(entry)
             # claude_code grants live in one ~/.claude/.credentials.json (or Keychain) every profile reads: take its
             # lock (inner, per ``_auth_store_lock``'s order) and re-read it; a POST a CLI rotation fails is retried once.
@@ -1672,10 +1669,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         self._replace_entry(entry, updated)
         # Declare the cleared id: a borrowed row carries no access_token on disk, so the merge's token-change bypass
         # cannot apply and a plain persist would copy the still-binding cooldown back over this success.
-        self._persist(status_cleared_ids=[updated.id] if clear_status else None)
-        # The live row: the persist keeps a peer's newer pair. Sync it back (compare-and-swap) so the next load_pool()
-        # re-seeds fresh state, not consumed tokens; when a peer already rotated the singleton past ours, adopt it.
-        live = self._find(lambda e: e.id == updated.id) or updated
+        live = self._persist_rotated_entry(entry, updated, clear_status=clear_status)
+        # The persist keeps a peer's newer pair. Sync the singleton back without overwriting a newer generation.
         if not self._sync_device_code_entry_to_auth_store(live, spent=entry.refresh_token):
             live = self._sync_entry_from_auth_store(live)
         return live
@@ -1954,7 +1949,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         available: list[PooledCredential] = []
         pending_refresh: list[PooledCredential] = []
         sole_credential = self._is_sole_credential()
-        for entry in self._entries:
+        for entry in self._rows_without_failed_rotations():
             # Borrowed credentials persist as metadata-only references and are
             # hydrated from their live source on load; never lease an
             # unhydrated duplicate as an empty key.
