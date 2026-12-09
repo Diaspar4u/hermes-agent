@@ -208,3 +208,43 @@ async def test_retired_adapter_edits_and_deletes_through_its_same_profile_replac
     assert deleted is True
     replacement.edit_message.assert_awaited_once_with("123", "7", "progress", finalize=True, metadata=None)
     replacement.delete_message.assert_awaited_once_with("123", "7")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media", ["album", "url", "file"])
+@pytest.mark.parametrize("has_replacement", [False, True])
+async def test_retired_adapter_media_uses_only_its_own_profile(media, has_replacement, tmp_path, monkeypatch):
+    old = _retired_secondary()
+    bot_method = {"album": "send_media_group", "url": "send_photo", "file": "send_document"}[media]
+    receipt = MagicMock(message_id=42)
+    response = [receipt] if media == "album" else receipt
+    live = _make_adapter()
+    live.set_owner_profile("yori")
+    live._bot = _connected_bot()
+    live_send = AsyncMock(return_value=response)
+    setattr(live._bot, bot_method, live_send)
+    primary = _make_adapter()
+    primary._bot = _connected_bot()
+    primary_send = AsyncMock(return_value=response)
+    setattr(primary._bot, bot_method, primary_send)
+    profiles = {"yori": {old.platform: live} if has_replacement else {}}
+    monkeypatch.setattr(old, "gateway_runner", _multiplexed_runner(primary, profiles))
+
+    if media == "album":
+        result = await old.send_multiple_images("123", [("https://93.184.216.34/a.png", ""), ("https://93.184.216.34/b.png", "")])
+    elif media == "url":
+        result = await old.send_image("123", "https://93.184.216.34/a.png")
+    else:
+        attachment = tmp_path / "report.txt"
+        attachment.write_text("report\n", encoding="utf-8")
+        result = await old.send_document("123", str(attachment))
+
+    assert old._bot is None
+    primary_send.assert_not_called()
+    if has_replacement:
+        assert result.success
+        assert result.message_id == (None if media == "album" else "42")
+        live_send.assert_awaited_once()
+    else:
+        assert not result.success and result.error == "Not connected"
+        live_send.assert_not_called()
