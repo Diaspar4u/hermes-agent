@@ -407,7 +407,7 @@ def _active_profile_line(agent: Any) -> str:
             "skills/, plugins/, cron/, and memories/ that affect a different "
             "session than this one. Do not modify another profile's "
             "skills/plugins/cron/memories unless the user explicitly directs "
-            "you to."
+            "you to. The soft write guard blocks these by default; pass cross_profile=True only after explicit direction."
         )
     # A non-default name is only returned when the resolved home is ALREADY
     # <root>/profiles/<name>, so the profile home is the session home itself.
@@ -425,7 +425,7 @@ def _active_profile_line(agent: Any) -> str:
         f"{default_root}/cron/, {default_root}/memories/ — those belong to a "
         f"different session run from a different shell. Do NOT modify "
         f"another profile's skills/plugins/cron/memories unless the user "
-        f"explicitly directs you to."
+        f"explicitly directs you to. The soft write guard blocks these by default; pass cross_profile=True only after explicit direction."
     )
 
 

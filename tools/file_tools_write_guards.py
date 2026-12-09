@@ -5,7 +5,7 @@ the tool returns verbatim.
 Guards, in the order the tools apply them: ``_check_sensitive_path`` (hard
 deny), ``_check_binary_document_write``, ``_check_protected_instruction_write``
 (ALWAYS ask), ``_check_approval_required_write`` (normal gate),
-``_check_cross_profile_path`` (sandbox-mirror lost-work), ``_is_internal_file_tool_content``.
+``_check_cross_profile_path`` (profile state and sandbox mirrors), ``_is_internal_file_tool_content``.
 ``_stale_overwrite_blocker`` (write_file only, under the per-path lock) refuses a
 whole-file overwrite of content this task never saw or that changed since.
 """
@@ -15,7 +15,10 @@ import os
 import unicodedata
 from pathlib import Path
 
-from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
+from agent.file_safety import (
+    deny_key, get_container_mirror_warning, get_cross_profile_warning, get_nt_namespace_error,
+    get_sandbox_mirror_warning, is_pseudo_filesystem_write_path,
+)
 from hermes_constants import get_hermes_home, named_profile_home
 from tools import file_state
 from tools.binary_extensions import (
@@ -450,14 +453,11 @@ def _get_container_mirror_prefix_for_task(task_id: str = "default") -> str | Non
 
 
 def _check_cross_profile_path(filepath: str, task_id: str = "default") -> str | None:
-    """Soft-guard: warn when ``filepath`` lands on a host-side or Docker sandbox MIRROR of
-    Hermes state (a write the host never reads). Not profile isolation — that guard was
-    removed; ``cross_profile=True`` keeps bypassing this one for replay compat. Fails open."""
-    try:
-        from agent.file_safety import get_container_mirror_warning, get_sandbox_mirror_warning
-    except Exception:
-        return None
+    """Warn for another profile's scoped state or a non-authoritative sandbox mirror."""
     resolved = _resolved_or_raw(filepath, task_id)
+    warning = get_cross_profile_warning(resolved)
+    if warning is not None:
+        return warning
     warning = get_sandbox_mirror_warning(resolved)
     if warning is not None:
         return warning

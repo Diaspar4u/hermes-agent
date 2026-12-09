@@ -1,4 +1,4 @@
-"""Tests for the active-profile resolver in agent/file_safety."""
+"""Active profile resolution and retained downstream profile-state guard."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -88,3 +88,26 @@ class TestResolveActiveProfileName:
         monkeypatch.setattr(fs, "_hermes_home_path", _boom)
         # Should not raise — falls back to "default"
         assert fs._resolve_active_profile_name() == "default"
+
+
+@pytest.mark.parametrize("area", ["skills", "plugins", "cron", "memories"])
+def test_scoped_targets_follow_resolved_profile_ownership(fake_hermes, monkeypatch, area):
+    from agent.file_safety import classify_cross_profile_target
+    _set_active_home(monkeypatch, fake_hermes["security_home"])
+    root = fake_hermes["root"]
+    default = classify_cross_profile_target(str(root / area / "entry"))
+    other = classify_cross_profile_target(str(fake_hermes["coder_home"] / area / "entry"))
+    assert default is not None and default["target_profile"] == "default"
+    assert other is not None and other["target_profile"] == "coder"
+    assert classify_cross_profile_target(str(fake_hermes["security_home"] / area / "entry")) is None
+    assert classify_cross_profile_target(str(root / "config.yaml")) is None
+
+
+@pytest.mark.platforms("posix")
+def test_symlink_cannot_disguise_other_profile(fake_hermes, monkeypatch, tmp_path):
+    from agent.file_safety import classify_cross_profile_target
+    _set_active_home(monkeypatch, fake_hermes["security_home"])
+    alias = tmp_path / "alias"
+    alias.symlink_to(fake_hermes["coder_home"] / "skills", target_is_directory=True)
+    result = classify_cross_profile_target(str(alias / "foo" / "SKILL.md"))
+    assert result is not None and result["target_profile"] == "coder"

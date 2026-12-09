@@ -3,6 +3,11 @@
   "name": "patch",
   "parameters": {
     "properties": {
+      "cross_profile": {
+        "default": false,
+        "description": "Bypass the profile soft guard only after explicit user direction to edit another profile's skills/plugins/cron/memories.",
+        "type": "boolean"
+      },
       "new_string": {
         "description": "Changed replacement text; it must differ from old_string. Pass empty string '' to delete the matched text.",
         "type": "string"
