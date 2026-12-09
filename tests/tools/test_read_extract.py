@@ -28,6 +28,7 @@ from tools.read_extract import (
     is_extractable_document,
 )
 from tools.file_tools import read_file_tool
+from tools.file_tools_read_tracking import programmatic_file_read
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +60,29 @@ def _write_xlsx(path, *, workbook, rels, shared, sheets):
 
 _NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+
+@pytest.mark.parametrize("redact_cell", [False, True])
+def test_programmatic_extracted_page_preserves_data_before_formatting(tmp_path, monkeypatch, redact_cell):
+    path = tmp_path / "report.docx"
+    line = "wide-value" if redact_cell else "x" * 12_000
+    _write_docx(path, f'<w:document xmlns:w="{_NS_W}"><w:body>'
+                f'<w:p><w:r><w:t>{line}</w:t></w:r></w:p><w:p/>'
+                '<w:p><w:r><w:t>last</w:t></w:r></w:p></w:body></w:document>')
+    if redact_cell:
+        monkeypatch.setattr("tools.file_tools.redact_sensitive_text", lambda text, **_: (
+            text.replace(line, "[REDACTED]") if not text.startswith("1|") else text))
+    baseline = mock.Mock()
+    monkeypatch.setattr("tools.file_tools._mark_full_write_baseline", baseline)
+    limit = 3 if redact_cell else 2
+    ordinary = json.loads(read_file_tool(str(path), limit=limit, task_id="extract-chat"))
+    assert "text" not in ordinary
+    baseline.reset_mock()
+    with programmatic_file_read():
+        cell = json.loads(read_file_tool(str(path), limit=limit, task_id="extract-cell"))
+    assert cell["content"] == ordinary["content"]
+    assert cell["text"] == ("[REDACTED]\n\nlast\n" if redact_cell else line + "\n\n")
+    baseline.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

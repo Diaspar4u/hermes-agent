@@ -494,7 +494,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     total_lines = len(lines)
     offset = tail_start(total_lines, tail, offset)
     end_line = offset + limit - 1
-    page_text = "\n".join(lines[offset - 1:end_line])
+    page_lines = lines[offset - 1:end_line]
+    page_text = "\n".join(page_lines)
     max_line_length = get_max_line_length()
     truncated_lines = any(len(line) > max_line_length for line in page_text.split('\n'))
     result_dict = {
@@ -512,15 +513,22 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     max_chars = _get_max_read_chars()
     if len(result_dict["content"]) > max_chars and not is_programmatic_read():
         _apply_char_budget(result_dict, result_dict["content"], offset, total_lines, max_chars)
+    secret_file = _is_secret_file_arg(str(_resolved))
     if result_dict["content"]:
         rendered = result_dict["content"]
         result_dict["content"] = redact_sensitive_text(
-            rendered, file_read=True,
-            secret_file=_is_secret_file_arg(str(_resolved)))
+            rendered, file_read=True, secret_file=secret_file)
         redacted = result_dict["content"] != rendered
     else:
         redacted = False
-    result_dict.update(cell_read_fields(result_dict["content"], is_programmatic_read()))
+    if is_programmatic_read() and not archived:
+        # Preserve extracted lines before the rendered view adds gutters and clamps long lines.
+        raw_page = "".join(line + "\n" for line in page_lines)
+        cell_text = redact_sensitive_text(raw_page, file_read=True, secret_file=secret_file)
+        result_dict["text"] = cell_text
+        redacted = redacted or cell_text != raw_page
+    else:
+        result_dict.update(cell_read_fields(result_dict["content"], is_programmatic_read()))
     if (offset == 1 and not result_dict["truncated"] and not redacted
             and not truncated_lines and not result_dict.get("truncated_lines")):
         # The whole document was shown, so a text-authorable format (.ipynb)
