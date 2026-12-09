@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import sys
 
+from gateway.platforms.whatsapp_common import (
+    record_whatsapp_bridge_dependency_fingerprint, whatsapp_bridge_dependencies_fresh,
+)
 from hermes_cli.cli_output import line_input
 from hermes_cli.model_setup_flows_common import _say
 
@@ -116,24 +119,7 @@ def _whatsapp_warn_customer_facing(wa_mode: str, get_env_value) -> None:
 
 
 def _whatsapp_bridge_dependencies_current(bridge_dir) -> bool:
-    """An existing node_modules directory can still contain the previous bridge build."""
-    try:
-        desired = json.loads((bridge_dir / "package-lock.json").read_text(encoding="utf-8-sig"))
-        installed = json.loads((bridge_dir / "node_modules" / ".package-lock.json").read_text(encoding="utf-8-sig"))
-        packages = desired["packages"]
-        actual = installed["packages"]
-        dependencies = packages[""]["dependencies"]
-        for name in dependencies:
-            key = "node_modules/" + name
-            expected = packages[key]
-            present = actual.get(key, {})
-            if any(present.get(field) != expected.get(field) for field in ("version", "integrity")):
-                return False
-            if not (bridge_dir / key / "package.json").is_file():
-                return False
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
-    return True
+    return whatsapp_bridge_dependencies_fresh(bridge_dir)
 
 
 def _whatsapp_install_bridge(bridge_dir) -> bool:
@@ -171,6 +157,7 @@ def _whatsapp_install_bridge(bridge_dir) -> bool:
         preview = "\n".join(err.splitlines()[-30:]) if err else "(no output)"
         _say("  ✗ npm install failed:", preview)
         return False
+    record_whatsapp_bridge_dependency_fingerprint(bridge_dir)
     print("  ✓ Dependencies installed")
     return True
 

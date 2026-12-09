@@ -365,7 +365,11 @@ def _terminate_bridge_process(proc, *, force: bool = False) -> None:
 
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin, apply_web_version_env
+from gateway.platforms.whatsapp_common import (
+    WhatsAppBehaviorMixin, apply_web_version_env, record_whatsapp_bridge_dependency_fingerprint,
+    whatsapp_bridge_dependencies_fresh,
+)
+from pm import lazy_installs_allowed
 from gateway.whatsapp_identity import normalize_whatsapp_mention_jid, to_whatsapp_jid
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, SUPPORTED_DOCUMENT_TYPES, cache_image_from_url, cache_audio_from_url,
@@ -711,14 +715,14 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 session, f"http://127.0.0.1:{self._bridge_port}", self._bridge_token, aiohttp.ClientTimeout(total=2))
 
     def _ensure_bridge_deps(self, bridge_dir: Path) -> bool:
-        """npm install when node_modules is missing OR package.json hash != stamp file. False = fatal error set."""
-        _dep_stamp = bridge_dir / "node_modules" / ".hermes-pkg-hash"  # holds the package.json hash of the last install
-        _pkg_hash = _file_content_hash(bridge_dir / "package.json")
-        try:
-            if (bridge_dir / "node_modules").exists() and _dep_stamp.read_text(encoding="utf-8-sig").strip() == _pkg_hash and bool(_pkg_hash):
-                return True
-        except OSError:
-            pass
+        """Check prepared dependencies, installing on demand only when PM allows it."""
+        if whatsapp_bridge_dependencies_fresh(bridge_dir):
+            return True
+        if not lazy_installs_allowed():
+            self._set_fatal_error("whatsapp_bridge_deps_not_prepared",
+                                  "WhatsApp bridge dependencies are stale or missing and lazy installs are disabled. "
+                                  "Prepare them with `hermes whatsapp` before starting the gateway.", retryable=False)
+            return False
         print(f"[{self.name}] Installing WhatsApp bridge dependencies...")
         detail = ""
         try:  # Default 300s accommodates slow systems like an Unraid NAS.
@@ -736,9 +740,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                                             env=env, **_RUN_TEXT, check=False)
             if install_result.returncode == 0:
                 print(f"[{self.name}] Dependencies installed")
-                with suppress(OSError):  # Stamp is an optimization; install still succeeded
-                    if _pkg_hash:
-                        _dep_stamp.write_text(_pkg_hash, encoding="utf-8")
+                record_whatsapp_bridge_dependency_fingerprint(bridge_dir)
                 return True
             print(f"[{self.name}] npm install failed: {install_result.stderr}")
             detail = f" ({install_result.stderr.strip()[-500:]})" if install_result.stderr else ""
