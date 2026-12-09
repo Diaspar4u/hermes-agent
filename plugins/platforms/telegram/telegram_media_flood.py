@@ -18,11 +18,14 @@ import re
 import shutil
 import tempfile
 from contextvars import ContextVar
-from typing import Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from gateway.platforms.base import SendResult
 from plugins.platforms.telegram.telegram_media_budget import media_sources, scaled_budgets
 from plugins.platforms.telegram.telegram_media_retry import send_media_retrying, unconfirmed_media_result
+
+if TYPE_CHECKING:
+    from plugins.platforms.telegram.adapter import TelegramAdapter
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
@@ -97,6 +100,9 @@ class _KnownFloodWindow(Exception):
 class TelegramMediaFloodMixin:
     """Native local-file upload shell + flood recovery shared by every media sender."""
 
+    if TYPE_CHECKING:
+        def _replacement_telegram_adapter(self) -> Optional[TelegramAdapter]: ...
+
     media_caption_limit = 1024  # a photo's caption cap: the runtime footer may ride it (gateway.runtime_footer)
 
     async def _send_media(
@@ -121,6 +127,12 @@ class TelegramMediaFloodMixin:
         thumbnail is a temp file it deletes on return must pass both, so a deferred re-upload rebuilds
         it instead of reading a removed path."""
         if not self._bot:
+            live = self._replacement_telegram_adapter()
+            if live is not None:
+                return await live._send_local_file(
+                    label, path, chat_id, reply_to, metadata, media_key, build_kwargs, on_error,
+                    redo=redo, source=source,
+                )
             return SendResult(success=False, error="Not connected")
         if not await asyncio.to_thread(os.path.exists, path):
             return SendResult(success=False, error=self._missing_media_path_error(label, path))

@@ -4894,7 +4894,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Send images as Telegram albums (``telegram_album.send_photo_album``). Animated GIFs can't join a
         media group (need ``send_animation``) so they go via the base per-image path."""
         if not self._bot:
-            return SendResult(success=False, error="Not connected")
+            return await self._send_album_via_replacement(chat_id, images, metadata, human_delay)
         if not images:
             return SendResult(success=False, error="no images to send")
         try:
@@ -5007,7 +5007,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send a URL image as a Telegram photo: URL send (<5MB) → download+upload (≤10MB) → base text."""
         if not self._bot:
-            return SendResult(success=False, error="Not connected")
+            return await self._send_image_via_replacement(chat_id, image_url, caption, reply_to, metadata)
         from utils.url_safety import is_safe_url
         if not is_safe_url(image_url):
             logger.warning("[%s] Blocked unsafe image URL (SSRF protection)", self.name)

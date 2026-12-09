@@ -4,9 +4,12 @@ in the SAME profile (#94498, #98228, #143364)."""
 
 import asyncio
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.platforms.base import SendResult
+
+if TYPE_CHECKING:
+    from plugins.platforms.telegram.adapter import TelegramAdapter
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
@@ -14,7 +17,7 @@ logger = logging.getLogger("plugins.platforms.telegram.adapter")
 class TelegramReplacementMixin:
     """Replacement lookup and reconnect wait for ``TelegramAdapter``."""
 
-    def _replacement_telegram_adapter(self) -> "Optional[TelegramReplacementMixin]":
+    def _replacement_telegram_adapter(self) -> "Optional[TelegramAdapter]":
         """Live adapter if the reconnect watcher replaced us in our own profile's adapter map
         (an in-flight turn still holds the old instance whose ``_bot`` stays None).
 
@@ -37,6 +40,20 @@ class TelegramReplacementMixin:
         if live is None:
             return SendResult(success=False, error="Not connected")
         return await live.edit_message(chat_id, message_id, content, **kwargs)
+
+    async def _send_album_via_replacement(self, chat_id: str, images: list[tuple],
+                                          metadata: Optional[dict[str, Any]], human_delay: float) -> SendResult:
+        live = self._replacement_telegram_adapter()
+        if live is None:
+            return SendResult(success=False, error="Not connected")
+        return await live.send_multiple_images(chat_id, images, metadata=metadata, human_delay=human_delay)
+
+    async def _send_image_via_replacement(self, chat_id: str, image_url: str, caption: Optional[str],
+                                          reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> SendResult:
+        live = self._replacement_telegram_adapter()
+        if live is None:
+            return SendResult(success=False, error="Not connected")
+        return await live.send_image(chat_id, image_url, caption=caption, reply_to=reply_to, metadata=metadata)
 
     async def _wait_for_reconnection(self) -> bool:
         """Wait for ``_bot`` or a replacement adapter; False on expiry or permanent fatal."""
